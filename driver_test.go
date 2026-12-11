@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net"
 	"net/http"
@@ -37,6 +38,7 @@ import (
 	dtestutil "github.com/hashicorp/nomad/plugins/drivers/testutils"
 	spec "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/shoenig/test/must"
+	"github.com/shoenig/test/wait"
 )
 
 var (
@@ -2332,6 +2334,77 @@ func TestPodmanDriver_SignalTask(t *testing.T) {
 	case <-time.After(60 * time.Second):
 		t.Fatalf("Container did not exit in time")
 	}
+}
+
+type nopWriteCloser struct{ io.Writer }
+
+func (nopWriteCloser) Close() error { return nil }
+
+// An exec whose stream ends before its command exits must not leave the
+// command running in the container.
+func TestPodmanDriver_ExecTaskStreaming_StreamEnded(t *testing.T) {
+	ci.Parallel(t)
+
+	taskCfg := newTaskConfig("", busyboxLongRunningCmd)
+	task := &drivers.TaskConfig{
+		ID:        uuid.Generate(),
+		Name:      "exec_stream_ended",
+		AllocID:   uuid.Generate(),
+		Resources: createBasicResources(),
+	}
+	must.NoError(t, task.EncodeConcreteDriverConfig(&taskCfg))
+
+	d := podmanDriverHarness(t, nil)
+	cleanup := d.MkAllocDir(task, true)
+	defer cleanup()
+
+	_, _, err := d.StartTask(task)
+	must.NoError(t, err)
+
+	defer func() {
+		_ = d.DestroyTask(task.ID, true)
+	}()
+
+	driver := getPodmanDriver(t, d)
+	handle, ok := driver.tasks.Get(task.ID)
+	must.True(t, ok)
+
+	execRunning := func() bool {
+		out, err := exec.Command("podman", "top", handle.containerID, "args").CombinedOutput()
+		must.NoError(t, err, must.Sprint(string(out)))
+		return strings.Contains(string(out), "sleep 1001")
+	}
+
+	stdin, stdinWriter := io.Pipe()
+	defer stdinWriter.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	execErr := make(chan error, 1)
+	go func() {
+		_, err := driver.ExecTaskStreaming(ctx, task.ID, &drivers.ExecOptions{
+			Command: []string{"sleep", "1001"},
+			Stdin:   stdin,
+			Stdout:  nopWriteCloser{io.Discard},
+			Stderr:  nopWriteCloser{io.Discard},
+		})
+		execErr <- err
+	}()
+
+	must.Wait(t, wait.InitialSuccess(
+		wait.BoolFunc(execRunning),
+		wait.Timeout(30*time.Second),
+		wait.Gap(100*time.Millisecond),
+	))
+
+	cancel()
+	select {
+	case <-execErr:
+	case <-time.After(30 * time.Second):
+		t.Fatal("ExecTaskStreaming did not return after its context was canceled")
+	}
+
+	must.False(t, execRunning())
 }
 
 func TestPodmanDriver_Sysctl(t *testing.T) {

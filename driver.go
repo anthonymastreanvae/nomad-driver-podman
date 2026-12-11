@@ -1755,8 +1755,18 @@ func (d *Driver) ExecTaskStreaming(ctx context.Context, taskID string, execOptio
 		ResizeCh:     execOptions.ResizeCh,
 	}
 	err = handle.podmanClient.ExecStart(ctx, sessionId, startRequest)
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		d.logger.Error("Exec session returned with error", "sessionId", sessionId, "error", err)
+
+		// The attach ended before the command exited, and podman keeps the
+		// command running until it is told otherwise. ctx may already be
+		// done, so use the driver's context.
+		if rmErr := handle.podmanClient.ExecRemove(d.ctx, sessionId, true); rmErr != nil {
+			d.logger.Warn("Unable to remove exec session", "sessionId", sessionId, "error", rmErr)
+		}
 		return nil, err
 	}
 
