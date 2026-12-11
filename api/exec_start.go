@@ -120,6 +120,11 @@ func (c *API) ExecStart(ctx context.Context, sessionID string, options ExecStart
 			if err != nil {
 				c.logger.Error("Failed to send stdin to exec session", "error", err)
 			}
+
+			// Half-close, so a command reading stdin sees its end.
+			if conn, ok := socket.(interface{ CloseWrite() error }); ok {
+				_ = conn.CloseWrite()
+			}
 		}()
 	}
 

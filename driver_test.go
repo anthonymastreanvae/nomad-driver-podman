@@ -2340,15 +2340,14 @@ type nopWriteCloser struct{ io.Writer }
 
 func (nopWriteCloser) Close() error { return nil }
 
-// An exec whose stream ends before its command exits must not leave the
-// command running in the container.
-func TestPodmanDriver_ExecTaskStreaming_StreamEnded(t *testing.T) {
-	ci.Parallel(t)
-
+// startExecTarget starts a long-running busybox task for exec tests and
+// returns the driver and the task's container. The task is destroyed when the
+// test ends.
+func startExecTarget(t *testing.T, name string) (*Driver, string, string) {
 	taskCfg := newTaskConfig("", busyboxLongRunningCmd)
 	task := &drivers.TaskConfig{
 		ID:        uuid.Generate(),
-		Name:      "exec_stream_ended",
+		Name:      name,
 		AllocID:   uuid.Generate(),
 		Resources: createBasicResources(),
 	}
@@ -2356,34 +2355,42 @@ func TestPodmanDriver_ExecTaskStreaming_StreamEnded(t *testing.T) {
 
 	d := podmanDriverHarness(t, nil)
 	cleanup := d.MkAllocDir(task, true)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	_, _, err := d.StartTask(task)
 	must.NoError(t, err)
-
-	defer func() {
+	t.Cleanup(func() {
 		_ = d.DestroyTask(task.ID, true)
-	}()
+	})
 
 	driver := getPodmanDriver(t, d)
 	handle, ok := driver.tasks.Get(task.ID)
 	must.True(t, ok)
+	return driver, task.ID, handle.containerID
+}
 
-	execRunning := func() bool {
-		out, err := exec.Command("podman", "top", handle.containerID, "args").CombinedOutput()
-		must.NoError(t, err, must.Sprint(string(out)))
-		return strings.Contains(string(out), "sleep 1001")
-	}
+// containerRuns reports whether a process in container has a command line
+// containing args.
+func containerRuns(t *testing.T, container string, args string) bool {
+	out, err := exec.Command("podman", "top", container, "args").CombinedOutput()
+	must.NoError(t, err, must.Sprint(string(out)))
+	return strings.Contains(string(out), args)
+}
 
+// endExecStream runs command through ExecTaskStreaming, waits until every one
+// of running is in the container, then cancels the stream's context and waits
+// for ExecTaskStreaming to return.
+func endExecStream(t *testing.T, driver *Driver, taskID string, container string, command []string, tty bool, running ...string) {
 	stdin, stdinWriter := io.Pipe()
-	defer stdinWriter.Close()
+	t.Cleanup(func() { _ = stdinWriter.Close() })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	execErr := make(chan error, 1)
 	go func() {
-		_, err := driver.ExecTaskStreaming(ctx, task.ID, &drivers.ExecOptions{
-			Command: []string{"sleep", "1001"},
+		_, err := driver.ExecTaskStreaming(ctx, taskID, &drivers.ExecOptions{
+			Command: command,
+			Tty:     tty,
 			Stdin:   stdin,
 			Stdout:  nopWriteCloser{io.Discard},
 			Stderr:  nopWriteCloser{io.Discard},
@@ -2391,11 +2398,13 @@ func TestPodmanDriver_ExecTaskStreaming_StreamEnded(t *testing.T) {
 		execErr <- err
 	}()
 
-	must.Wait(t, wait.InitialSuccess(
-		wait.BoolFunc(execRunning),
-		wait.Timeout(30*time.Second),
-		wait.Gap(100*time.Millisecond),
-	))
+	for _, args := range running {
+		must.Wait(t, wait.InitialSuccess(
+			wait.BoolFunc(func() bool { return containerRuns(t, container, args) }),
+			wait.Timeout(30*time.Second),
+			wait.Gap(100*time.Millisecond),
+		))
+	}
 
 	cancel()
 	select {
@@ -2403,8 +2412,52 @@ func TestPodmanDriver_ExecTaskStreaming_StreamEnded(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("ExecTaskStreaming did not return after its context was canceled")
 	}
+}
 
-	must.False(t, execRunning())
+// An exec whose stream ends before its command exits must not leave the
+// command running in the container.
+func TestPodmanDriver_ExecTaskStreaming_StreamEnded(t *testing.T) {
+	ci.Parallel(t)
+
+	driver, taskID, container := startExecTarget(t, "exec_stream_ended")
+	endExecStream(t, driver, taskID, container, []string{"sleep", "1001"}, false, "sleep 1001")
+
+	must.False(t, containerRuns(t, container, "sleep 1001"))
+}
+
+// A shell's background job runs in a process group of its own, so ending the
+// exec's own process leaves it running; the whole session has to end.
+func TestPodmanDriver_ExecTaskStreaming_StreamEnded_BackgroundJob(t *testing.T) {
+	ci.Parallel(t)
+
+	driver, taskID, container := startExecTarget(t, "exec_background_job")
+	endExecStream(t, driver, taskID, container,
+		[]string{"sh", "-c", "set -m; sleep 1003 & exec sleep 1004"}, true,
+		"sleep 1003", "sleep 1004")
+
+	must.False(t, containerRuns(t, container, "sleep 1003"))
+	must.False(t, containerRuns(t, container, "sleep 1004"))
+}
+
+// Closing stdin must reach the command, so one that reads stdin to its end exits.
+func TestPodmanDriver_ExecTaskStreaming_StdinClosed(t *testing.T) {
+	ci.Parallel(t)
+
+	driver, taskID, _ := startExecTarget(t, "exec_stdin_closed")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var stdout strings.Builder
+	result, err := driver.ExecTaskStreaming(ctx, taskID, &drivers.ExecOptions{
+		Command: []string{"cat"},
+		Stdin:   io.NopCloser(strings.NewReader("hello\n")),
+		Stdout:  nopWriteCloser{&stdout},
+		Stderr:  nopWriteCloser{io.Discard},
+	})
+
+	must.NoError(t, err)
+	must.Eq(t, 0, result.ExitCode)
+	must.Eq(t, "hello\n", stdout.String())
 }
 
 func TestPodmanDriver_Sysctl(t *testing.T) {
